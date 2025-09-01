@@ -9,23 +9,20 @@ env:
 phases:
   pre_build:
     commands:
-      - echo "==> Resolve account & ECR URI"
+      - echo "Resolve account and ECR URI"
       - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
       - ECR_URI=${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPO}
-      - echo "==> Ensure ECR repo exists"
+      - echo "Ensure ECR repo exists (create if missing)"
       - aws ecr describe-repositories --repository-names ${ECR_REPO} --region ${AWS_REGION} >/dev/null 2>&1 || aws ecr create-repository --repository-name ${ECR_REPO} --region ${AWS_REGION} >/dev/null
-      - echo "==> Login to ECR"
+      - echo "Login to ECR"
       - aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+
   build:
     commands:
-      - echo "==> Build image"
-      - docker build -t ${ECR_REPO}:${IMAGE_TAG} .
-      - echo "==> Tag image"
-      - docker tag ${ECR_REPO}:${IMAGE_TAG} ${ECR_URI}:${IMAGE_TAG}
-      - echo "==> Push image"
+      - echo "Build image directly with final tag (no 'docker tag' step)"
+      - docker build -t ${ECR_URI}:${IMAGE_TAG} .
+      - echo "Push"
       - docker push ${ECR_URI}:${IMAGE_TAG}
-  post_build:
-    commands:
-      - echo "Build complete. Image: ${ECR_URI}:${IMAGE_TAG}"
+
 artifacts:
   files: []
