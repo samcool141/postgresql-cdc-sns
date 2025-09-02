@@ -33,10 +33,8 @@ sns = boto3.client("sns", region_name=AWS_REGION)
 
 
 def parse_kv_opts(s: str) -> Dict[str, str]:
-    """
-    Parse a simple "k=v,k=v" string into dict. Empty string -> {}.
-    """
-    if not s.strip():
+    """Parse a simple 'k=v,k=v' string into dict. Empty string -> {}."""
+    if not s or not s.strip():
         return {}
     out = {}
     for part in s.split(","):
@@ -51,9 +49,7 @@ def parse_kv_opts(s: str) -> Dict[str, str]:
 
 
 def ensure_publication(conn) -> None:
-    """
-    Ensure a publication exists for pgoutput (idempotent).
-    """
+    """Ensure a publication exists for pgoutput (idempotent)."""
     with conn.cursor() as cur:
         try:
             cur.execute(
@@ -61,7 +57,6 @@ def ensure_publication(conn) -> None:
             )
             print(f"[setup] Created publication {PUBLICATION}")
         except Exception as e:
-            # If already exists, ignore; else re-raise
             msg = str(e).lower()
             if "already exists" in msg:
                 print(f"[setup] Publication {PUBLICATION} already exists")
@@ -79,8 +74,7 @@ def try_create_slot(conn, slot: str, plugin: str) -> None:
             cur.execute("SELECT * FROM pg_create_logical_replication_slot(%s, %s);", (slot, plugin))
             print(f"[setup] Created replication slot '{slot}' with plugin '{plugin}'")
         except Exception as e:
-            # Clear failed state for subsequent commands
-            conn.rollback()
+            conn.rollback()  # clear failed state
             msg = str(e)
             low = msg.lower()
             if "already exists" in low:
@@ -90,33 +84,27 @@ def try_create_slot(conn, slot: str, plugin: str) -> None:
                 print("[fatal] wal2json not available on this server (Aurora typically). "
                       "Use pgoutput or switch source to RDS PostgreSQL.")
                 sys.exit(2)
-            # Some UIs mask pg_lsn issues; still surface the root cause here.
             print(f"[setup] create slot error: {msg}")
             raise
 
 
 def ensure_slot_and_pub():
-    """
-    One-off setup connection in autocommit, never reused for streaming.
-    """
+    """One-off setup connection in autocommit, never reused for streaming."""
     if not PG_DSN:
         print("[fatal] PG_DSN/DB_DSN env is required")
         sys.exit(1)
 
     conn = psycopg2.connect(PG_DSN)
-    conn.autocommit = True
+    conn.autocommit = True  # OK on a normal connection
     try:
         if REPL_PLUGIN == "pgoutput":
-            # Ensure publication exists (idempotent)
             ensure_publication(conn)
-            # Optional: explicitly create a named slot with pgoutput if your code expects it
             try:
                 try_create_slot(conn, SLOT, "pgoutput")
             except UndefinedObject:
-                # Older engines might not like explicit create; safe to continue because pgoutput can stream
+                # Safe to continue; pgoutput can stream without explicit named slot in some clients
                 pass
         elif REPL_PLUGIN == "wal2json":
-            # Will fail on Aurora; succeed on RDS/self-hosted PG with wal2json extension installed
             try_create_slot(conn, SLOT, "wal2json")
         else:
             print(f"[fatal] Unknown REPL_PLUGIN '{REPL_PLUGIN}'. Use 'pgoutput' or 'wal2json'.")
@@ -126,9 +114,6 @@ def ensure_slot_and_pub():
 
 
 def compute_group_id(payload: Dict[str, Any]) -> str:
-    """
-    Heuristic: prefer customer_id/account_id if present, else fallback.
-    """
     for k in ("customer_id", "account_id", "user_id", "tenant_id"):
         v = payload.get(k)
         if isinstance(v, str) and v:
@@ -158,25 +143,20 @@ def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[s
 
 
 def stream_pgoutput():
-    """
-    Start logical replication with pgoutput. Requires a publication.
-    """
+    """Start logical replication with pgoutput. Requires a publication."""
     options = {
         "proto_version": PGOUTPUT_PROTO_VERSION,
         "publication_names": PGOUTPUT_PUBLICATIONS,
     }
 
+    # NOTE: Do NOT set autocommit on a ReplicationConnection (not writable & not needed)
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
-    conn.autocommit = True
     cur = conn.cursor()
 
     print(f"[stream] Starting pgoutput on slot='{SLOT}', publications='{PGOUTPUT_PUBLICATIONS}'")
 
     def on_message(msg: extras.LogicalReplicationMessage):
-        # msg.payload is a decoded structure when decode=True is used; with psycopg2 it is often bytes -> we parse below.
-        # In psycopg2 pgoutput, payload is bytes; you’d need a decoder to map to rows. For simplicity, wrap metadata.
         payload_text = getattr(msg, "payload", None)
-        # Build a generic envelope with metadata + raw payload bytes (base64/str)
         envelope = {
             "plugin": "pgoutput",
             "data_start": str(msg.data_start),
@@ -184,13 +164,10 @@ def stream_pgoutput():
             "time": getattr(msg, "timestamp", None),
             "payload": payload_text.decode("utf-8", errors="ignore") if isinstance(payload_text, (bytes, bytearray)) else payload_text,
         }
-
-        # Best effort group/dedupe
         group_id = compute_group_id({})
         dedupe_id = compute_dedupe_id(str(msg.data_start), None)
 
         publish_to_sns(envelope, group_id, dedupe_id)
-        # Acknowledge up to this LSN
         msg.send_feedback(flush_lsn=msg.data_start)
 
     try:
@@ -206,13 +183,11 @@ def stream_pgoutput():
 
 
 def stream_wal2json():
-    """
-    Start logical replication with wal2json (not available on Aurora).
-    """
+    """Start logical replication with wal2json (not available on Aurora)."""
     options = parse_kv_opts(WAL2JSON_OPTS)
 
+    # NOTE: Do NOT set autocommit on a ReplicationConnection (not writable & not needed)
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
-    conn.autocommit = True
     cur = conn.cursor()
 
     print(f"[stream] Starting wal2json on slot='{SLOT}', opts={options or '{}'}")
@@ -223,10 +198,8 @@ def stream_wal2json():
         try:
             obj = json.loads(text)
         except Exception:
-            # If wal2json not actually emitting JSON (or error), send raw
             obj = {"raw": text}
 
-        # Heuristic: derive group id from first change if available
         group_id = DEFAULT_MESSAGE_GROUP
         xid = obj.get("xid")
 
@@ -234,7 +207,6 @@ def stream_wal2json():
             changes = obj.get("change") or []
             if changes:
                 first = changes[0]
-                # Try to extract a customer_id from columns
                 names = first.get("columnnames") or []
                 vals  = first.get("columnvalues") or []
                 row = {names[i]: vals[i] for i in range(min(len(names), len(vals)))}
@@ -244,8 +216,6 @@ def stream_wal2json():
 
         dedupe_id = compute_dedupe_id(None, xid)
         publish_to_sns(obj, group_id, dedupe_id)
-
-        # Ack this LSN
         msg.send_feedback(flush_lsn=msg.data_start)
 
     try:
@@ -261,7 +231,6 @@ def stream_wal2json():
 
 
 def main():
-    # Guard rails
     if not TOPIC_ARN:
         print("[fatal] TOPIC_ARN env is required")
         sys.exit(1)
@@ -271,18 +240,16 @@ def main():
 
     print(f"[boot] plugin={REPL_PLUGIN} slot={SLOT} topic={TOPIC_ARN}")
 
-    # One-off setup with safe rollback behavior
+    # Setup (separate normal connection; autocommit allowed there)
     try:
         ensure_slot_and_pub()
     except SystemExit:
-        # propagate explicit fatal exits (e.g., wal2json unavailable)
         raise
     except Exception as e:
         print(f"[setup] Unexpected error:\n{e}\n{traceback.format_exc()}")
-        # Do not proceed to streaming on failed setup
         sys.exit(1)
 
-    # Streaming loop (single run; ECS will restart on exit)
+    # Stream
     try:
         if REPL_PLUGIN == "pgoutput":
             stream_pgoutput()
@@ -295,7 +262,6 @@ def main():
         raise
     except Exception as e:
         print(f"[stream] Unexpected error:\n{e}\n{traceback.format_exc()}")
-        # Exit non-zero so ECS restarts task (circuit-breaker will show useful logs)
         sys.exit(1)
 
 
