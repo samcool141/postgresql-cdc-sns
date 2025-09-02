@@ -149,7 +149,6 @@ def stream_pgoutput():
             "data_start": str(getattr(msg, "data_start", "")),
             "wal_end": str(getattr(msg, "wal_end", "")),
             "time": str(getattr(msg, "timestamp", "")),
-            # Forward raw frame as base64; consumer can decode or you can add a decoder later
             "payload_b64": base64.b64encode(raw_bytes).decode("ascii"),
         }
 
@@ -157,7 +156,8 @@ def stream_pgoutput():
         dedupe_id = compute_dedupe_id(str(getattr(msg, "data_start", "")), None)
 
         publish_to_sns(envelope, group_id, dedupe_id)
-        msg.send_feedback(flush_lsn=getattr(msg, "data_start", None))
+        # ACK via cursor (not the msg)
+        cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
         cur.start_replication(slot_name=SLOT, options=options, decode=False)
@@ -198,7 +198,8 @@ def stream_wal2json():
 
         dedupe_id = compute_dedupe_id(None, xid)
         publish_to_sns(obj, group_id, dedupe_id)
-        msg.send_feedback(flush_lsn=getattr(msg, "data_start", None))
+        # ACK via cursor (not the msg)
+        cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
         cur.start_replication(slot_name=SLOT, options=options, decode=True)
