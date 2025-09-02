@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-import time
+import base64
 import traceback
 from typing import Dict, Any, Optional
 
@@ -12,102 +12,86 @@ from psycopg2 import extras
 from psycopg2.errors import UndefinedObject
 
 # --- Env/config ---
-PG_DSN        = os.getenv("PG_DSN") or os.getenv("DB_DSN")  # "host=... dbname=... user=... password=... port=5432"
-REPL_PLUGIN   = os.getenv("REPL_PLUGIN", "pgoutput")        # "pgoutput" (Aurora) or "wal2json" (RDS/self-hosted)
+PG_DSN        = os.getenv("PG_DSN") or os.getenv("DB_DSN")
+REPL_PLUGIN   = os.getenv("REPL_PLUGIN", "pgoutput")        # "pgoutput" (Aurora) or "wal2json"
 SLOT          = os.getenv("SLOT", "poc_slot")
-PUBLICATION   = os.getenv("PUBLICATION", "cdc_pub")         # used for pgoutput
+PUBLICATION   = os.getenv("PUBLICATION", "cdc_pub")
 TOPIC_ARN     = os.getenv("TOPIC_ARN")
 AWS_REGION    = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
 
-# wal2json options (stringified JSON or simple "k=v,k=v")
-WAL2JSON_OPTS = os.getenv("WAL2JSON_OPTS", "")              # ex: 'pretty-print=1,format-version=2'
-# pgoutput options
+WAL2JSON_OPTS = os.getenv("WAL2JSON_OPTS", "")              # e.g. 'pretty-print=1,format-version=2'
 PGOUTPUT_PROTO_VERSION = os.getenv("PGOUTPUT_PROTO_VERSION", "1")
 PGOUTPUT_PUBLICATIONS  = os.getenv("PGOUTPUT_PUBLICATIONS", PUBLICATION)
 
-# FIFO SNS controls
-DEFAULT_MESSAGE_GROUP  = os.getenv("MESSAGE_GROUP_ID", "cdc-default")  # fallback if no entity key
-DEDUPE_FROM_LSN        = os.getenv("DEDUPE_FROM_LSN", "1") == "1"      # use LSN/xid as dedupe id when possible
+DEFAULT_MESSAGE_GROUP  = os.getenv("MESSAGE_GROUP_ID", "cdc-default")
+DEDUPE_FROM_LSN        = os.getenv("DEDUPE_FROM_LSN", "1") == "1"
 
 sns = boto3.client("sns", region_name=AWS_REGION)
 
 
 def parse_kv_opts(s: str) -> Dict[str, str]:
-    """Parse a simple 'k=v,k=v' string into dict. Empty string -> {}."""
+    d: Dict[str, str] = {}
     if not s or not s.strip():
-        return {}
-    out = {}
+        return d
     for part in s.split(","):
-        if not part.strip():
+        part = part.strip()
+        if not part:
             continue
         if "=" in part:
             k, v = part.split("=", 1)
-            out[k.strip()] = v.strip()
+            d[k.strip()] = v.strip()
         else:
-            out[part.strip()] = "1"
-    return out
+            d[part] = "1"
+    return d
 
 
 def ensure_publication(conn) -> None:
-    """Ensure a publication exists for pgoutput (idempotent)."""
     with conn.cursor() as cur:
         try:
-            cur.execute(
-                sql.SQL("CREATE PUBLICATION {} FOR ALL TABLES").format(sql.Identifier(PUBLICATION))
-            )
+            cur.execute(sql.SQL("CREATE PUBLICATION {} FOR ALL TABLES").format(sql.Identifier(PUBLICATION)))
             print(f"[setup] Created publication {PUBLICATION}")
         except Exception as e:
-            msg = str(e).lower()
-            if "already exists" in msg:
+            if "already exists" in str(e).lower():
                 print(f"[setup] Publication {PUBLICATION} already exists")
             else:
                 raise
 
 
 def try_create_slot(conn, slot: str, plugin: str) -> None:
-    """
-    Try to create a logical replication slot. If it already exists, ignore.
-    If wal2json isn't available, exit 2 (clean fail-fast).
-    """
     with conn.cursor() as cur:
         try:
             cur.execute("SELECT * FROM pg_create_logical_replication_slot(%s, %s);", (slot, plugin))
             print(f"[setup] Created replication slot '{slot}' with plugin '{plugin}'")
         except Exception as e:
-            conn.rollback()  # clear failed state
-            msg = str(e)
-            low = msg.lower()
-            if "already exists" in low:
+            conn.rollback()
+            msg = str(e).lower()
+            if "already exists" in msg:
                 print(f"[setup] Slot '{slot}' already exists ({plugin})")
                 return
-            if plugin == "wal2json" and ("not installed" in low or "0a000" in low):
-                print("[fatal] wal2json not available on this server (Aurora typically). "
-                      "Use pgoutput or switch source to RDS PostgreSQL.")
+            if plugin == "wal2json" and ("not installed" in msg or "0a000" in msg):
+                print("[fatal] wal2json not available on this server (Aurora typically). Use pgoutput or RDS PG.")
                 sys.exit(2)
-            print(f"[setup] create slot error: {msg}")
+            print(f"[setup] create slot error: {e}")
             raise
 
 
 def ensure_slot_and_pub():
-    """One-off setup connection in autocommit, never reused for streaming."""
     if not PG_DSN:
         print("[fatal] PG_DSN/DB_DSN env is required")
         sys.exit(1)
-
     conn = psycopg2.connect(PG_DSN)
-    conn.autocommit = True  # OK on a normal connection
+    conn.autocommit = True
     try:
         if REPL_PLUGIN == "pgoutput":
             ensure_publication(conn)
             try:
                 try_create_slot(conn, SLOT, "pgoutput")
             except UndefinedObject:
-                # Safe to continue; pgoutput can stream without explicit named slot in some clients
                 pass
         elif REPL_PLUGIN == "wal2json":
             try_create_slot(conn, SLOT, "wal2json")
         else:
-            print(f"[fatal] Unknown REPL_PLUGIN '{REPL_PLUGIN}'. Use 'pgoutput' or 'wal2json'.")
+            print(f"[fatal] Unknown REPL_PLUGIN '{REPL_PLUGIN}'")
             sys.exit(1)
     finally:
         conn.close()
@@ -143,39 +127,40 @@ def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[s
 
 
 def stream_pgoutput():
-    """Start logical replication with pgoutput. Requires a publication."""
+    """pgoutput is a binary protocol: use decode=False and forward base64 payload."""
     options = {
         "proto_version": PGOUTPUT_PROTO_VERSION,
         "publication_names": PGOUTPUT_PUBLICATIONS,
     }
-
-    # NOTE: Do NOT set autocommit on a ReplicationConnection (not writable & not needed)
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
     cur = conn.cursor()
 
     print(f"[stream] Starting pgoutput on slot='{SLOT}', publications='{PGOUTPUT_PUBLICATIONS}'")
 
-    def on_message(msg: extras.LogicalReplicationMessage):
-        payload_text = getattr(msg, "payload", None)
+    def on_message(msg):  # no type hint (compat across psycopg2 builds)
+        raw = getattr(msg, "payload", b"")
+        if isinstance(raw, str):
+            raw_bytes = raw.encode("utf-8", "ignore")
+        else:
+            raw_bytes = raw or b""
+
         envelope = {
             "plugin": "pgoutput",
-            "data_start": str(msg.data_start),
+            "data_start": str(getattr(msg, "data_start", "")),
             "wal_end": str(getattr(msg, "wal_end", "")),
-            "time": getattr(msg, "timestamp", None),
-            "payload": payload_text.decode("utf-8", errors="ignore") if isinstance(payload_text, (bytes, bytearray)) else payload_text,
+            "time": str(getattr(msg, "timestamp", "")),
+            # Forward raw frame as base64; consumer can decode or you can add a decoder later
+            "payload_b64": base64.b64encode(raw_bytes).decode("ascii"),
         }
+
         group_id = compute_group_id({})
-        dedupe_id = compute_dedupe_id(str(msg.data_start), None)
+        dedupe_id = compute_dedupe_id(str(getattr(msg, "data_start", "")), None)
 
         publish_to_sns(envelope, group_id, dedupe_id)
-        msg.send_feedback(flush_lsn=msg.data_start)
+        msg.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
-        cur.start_replication(
-            slot_name=SLOT,
-            options=options,
-            decode=True
-        )
+        cur.start_replication(slot_name=SLOT, options=options, decode=False)
         cur.consume_stream(on_message)
     finally:
         cur.close()
@@ -183,18 +168,16 @@ def stream_pgoutput():
 
 
 def stream_wal2json():
-    """Start logical replication with wal2json (not available on Aurora)."""
+    """wal2json emits JSON text: use decode=True and parse."""
     options = parse_kv_opts(WAL2JSON_OPTS)
-
-    # NOTE: Do NOT set autocommit on a ReplicationConnection (not writable & not needed)
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
     cur = conn.cursor()
 
     print(f"[stream] Starting wal2json on slot='{SLOT}', opts={options or '{}'}")
 
-    def on_message(msg: extras.LogicalReplicationMessage):
-        raw = msg.payload
-        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    def on_message(msg):  # no type hint
+        raw = getattr(msg, "payload", b"")
+        text = raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
         try:
             obj = json.loads(text)
         except Exception:
@@ -202,7 +185,6 @@ def stream_wal2json():
 
         group_id = DEFAULT_MESSAGE_GROUP
         xid = obj.get("xid")
-
         try:
             changes = obj.get("change") or []
             if changes:
@@ -216,14 +198,10 @@ def stream_wal2json():
 
         dedupe_id = compute_dedupe_id(None, xid)
         publish_to_sns(obj, group_id, dedupe_id)
-        msg.send_feedback(flush_lsn=msg.data_start)
+        msg.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
-        cur.start_replication(
-            slot_name=SLOT,
-            options=options,
-            decode=True
-        )
+        cur.start_replication(slot_name=SLOT, options=options, decode=True)
         cur.consume_stream(on_message)
     finally:
         cur.close()
@@ -240,7 +218,6 @@ def main():
 
     print(f"[boot] plugin={REPL_PLUGIN} slot={SLOT} topic={TOPIC_ARN}")
 
-    # Setup (separate normal connection; autocommit allowed there)
     try:
         ensure_slot_and_pub()
     except SystemExit:
@@ -249,7 +226,6 @@ def main():
         print(f"[setup] Unexpected error:\n{e}\n{traceback.format_exc()}")
         sys.exit(1)
 
-    # Stream
     try:
         if REPL_PLUGIN == "pgoutput":
             stream_pgoutput()
