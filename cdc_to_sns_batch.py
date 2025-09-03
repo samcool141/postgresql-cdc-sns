@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import base64
+import re
 import traceback
 from typing import Dict, Any, Optional
 
@@ -28,6 +29,10 @@ DEDUPE_FROM_LSN        = os.getenv("DEDUPE_FROM_LSN", "1") == "1"
 
 sns = boto3.client("sns", region_name=AWS_REGION)
 
+
+# ---------------------------
+# Helpers & setup
+# ---------------------------
 
 def parse_kv_opts(s: str) -> Dict[str, str]:
     d: Dict[str, str] = {}
@@ -97,14 +102,6 @@ def ensure_slot_and_pub():
         conn.close()
 
 
-def compute_group_id(payload: Dict[str, Any]) -> str:
-    for k in ("customer_id", "account_id", "user_id", "tenant_id"):
-        v = payload.get(k)
-        if isinstance(v, str) and v:
-            return f"{k}:{v}"
-    return DEFAULT_MESSAGE_GROUP
-
-
 def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
     if not DEDUPE_FROM_LSN:
         return None
@@ -126,8 +123,46 @@ def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[s
     sns.publish(**kwargs)
 
 
+def extract_row_json_from_pgoutput_frame(payload_b64: str) -> Optional[Dict[str, Any]]:
+    """
+    Decode a pgoutput frame (base64) and extract the embedded row-level JSON.
+    Your INSERT frames include a JSON object for the row; we pull that out safely.
+    Returns a dict or None if not found / not applicable (e.g., B/R/C frames).
+    """
+    if not payload_b64:
+        return None
+    try:
+        raw = base64.b64decode(payload_b64)
+    except Exception:
+        return None
+
+    # Keep only printable chars (tab, newline, CR, and ASCII 0x20..0x7E)
+    cleaned = bytes(c for c in raw if c in (9, 10, 13) or 32 <= c <= 126).decode("utf-8", errors="ignore")
+
+    # Find the largest {...} block (row JSON is the largest text block)
+    matches = list(re.finditer(r'\{.*\}', cleaned))
+    if not matches:
+        return None
+
+    json_str = max((m.group(0) for m in matches), key=len)
+    try:
+        return json.loads(json_str)
+    except Exception:
+        return None
+
+
+# ---------------------------
+# Streaming
+# ---------------------------
+
 def stream_pgoutput():
-    """pgoutput is a binary protocol: use decode=False and forward base64 payload."""
+    """
+    pgoutput is binary. We:
+      - receive raw frames (decode=False),
+      - try to extract row JSON (INSERT frames),
+      - publish the row JSON to SNS,
+      - set MessageGroupId = customer_id (exact UUID) when present.
+    """
     options = {
         "proto_version": PGOUTPUT_PROTO_VERSION,
         "publication_names": PGOUTPUT_PUBLICATIONS,
@@ -137,26 +172,33 @@ def stream_pgoutput():
 
     print(f"[stream] Starting pgoutput on slot='{SLOT}', publications='{PGOUTPUT_PUBLICATIONS}'")
 
-    def on_message(msg):  # no type hint (compat across psycopg2 builds)
-        raw = getattr(msg, "payload", b"")
-        if isinstance(raw, str):
-            raw_bytes = raw.encode("utf-8", "ignore")
+    def on_message(msg):
+        lsn = str(getattr(msg, "data_start", ""))
+
+        # Raw payload (bytes)
+        payload = getattr(msg, "payload", b"")
+        if isinstance(payload, (bytes, bytearray)):
+            payload_b64 = base64.b64encode(payload).decode("ascii")
+        elif isinstance(payload, str):
+            # very rare; normalize to b64
+            payload_b64 = base64.b64encode(payload.encode("utf-8", "ignore")).decode("ascii")
         else:
-            raw_bytes = raw or b""
+            payload_b64 = ""
 
-        envelope = {
-            "plugin": "pgoutput",
-            "data_start": str(getattr(msg, "data_start", "")),
-            "wal_end": str(getattr(msg, "wal_end", "")),
-            "time": str(getattr(msg, "timestamp", "")),
-            "payload_b64": base64.b64encode(raw_bytes).decode("ascii"),
-        }
+        row = extract_row_json_from_pgoutput_frame(payload_b64)
 
-        group_id = compute_group_id({})
-        dedupe_id = compute_dedupe_id(str(getattr(msg, "data_start", "")), None)
+        if row:
+            # EXACTLY the customer_id as MessageGroupId if present
+            group_id = row.get("customer_id") or row.get("account_id") or row.get("user_id") or row.get("tenant_id") or DEFAULT_MESSAGE_GROUP
+            dedupe_id = compute_dedupe_id(lsn, None)
 
-        publish_to_sns(envelope, group_id, dedupe_id)
-        # ACK via cursor (not the msg)
+            # Publish JUST the row JSON (clean payload for consumers)
+            publish_to_sns(row, group_id, dedupe_id)
+        else:
+            # Skip non-row frames (Begin/Relation/Commit, etc.)
+            pass
+
+        # ACK via cursor
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
@@ -168,14 +210,16 @@ def stream_pgoutput():
 
 
 def stream_wal2json():
-    """wal2json emits JSON text: use decode=True and parse."""
+    """
+    wal2json emits JSON text already. (Not for Aurora; kept for completeness.)
+    """
     options = parse_kv_opts(WAL2JSON_OPTS)
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
     cur = conn.cursor()
 
     print(f"[stream] Starting wal2json on slot='{SLOT}', opts={options or '{}'}")
 
-    def on_message(msg):  # no type hint
+    def on_message(msg):
         raw = getattr(msg, "payload", b"")
         text = raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
         try:
@@ -183,6 +227,7 @@ def stream_wal2json():
         except Exception:
             obj = {"raw": text}
 
+        # Derive group id from first change if possible
         group_id = DEFAULT_MESSAGE_GROUP
         xid = obj.get("xid")
         try:
@@ -192,13 +237,16 @@ def stream_wal2json():
                 names = first.get("columnnames") or []
                 vals  = first.get("columnvalues") or []
                 row = {names[i]: vals[i] for i in range(min(len(names), len(vals)))}
-                group_id = compute_group_id(row)
+                group_id = (row.get("customer_id") or row.get("account_id")
+                            or row.get("user_id") or row.get("tenant_id")
+                            or DEFAULT_MESSAGE_GROUP)
         except Exception:
             pass
 
         dedupe_id = compute_dedupe_id(None, xid)
         publish_to_sns(obj, group_id, dedupe_id)
-        # ACK via cursor (not the msg)
+
+        # ACK
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
