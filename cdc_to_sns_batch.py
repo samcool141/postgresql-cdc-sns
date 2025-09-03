@@ -4,7 +4,7 @@ import sys
 import base64
 import hashlib
 import traceback
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Tuple
 
 import boto3
 import psycopg2
@@ -29,6 +29,7 @@ DEDUPE_FROM_LSN        = os.getenv("DEDUPE_FROM_LSN", "1") == "1"
 
 sns = boto3.client("sns", region_name=AWS_REGION)
 
+# ---------------- helpers ----------------
 
 def parse_kv_opts(s: str) -> Dict[str, str]:
     d: Dict[str, str] = {}
@@ -74,7 +75,7 @@ def try_create_slot(conn, slot: str, plugin: str) -> None:
             if plugin == "wal2json" and (
                 "not installed" in msg
                 or "0a000" in msg
-                or "logical decoding plugin" in msg and "not found" in msg
+                or ("logical decoding plugin" in msg and "not found" in msg)
             ):
                 print("[fatal] wal2json not available on this server build. Use pgoutput (or another engine/version).")
                 sys.exit(2)
@@ -104,14 +105,6 @@ def ensure_slot_and_pub():
         conn.close()
 
 
-def compute_group_id(payload: Dict[str, Any]) -> str:
-    for k in ("customer_id", "account_id", "user_id", "tenant_id"):
-        v = payload.get(k)
-        if isinstance(v, str) and v:
-            return f"{k}:{v}"
-    return DEFAULT_MESSAGE_GROUP
-
-
 def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
     """
     Preferred: LSN (stable and monotonic per stream).
@@ -126,12 +119,53 @@ def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
     return None
 
 
-def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[str]) -> None:
+def extract_customer_id_from_change(change: Dict[str, Any]) -> Optional[str]:
+    """
+    Try to extract 'customer_id' from a single wal2json change entry.
+    Looks in columnnames/columnvalues and oldkeys.keynames/keyvalues.
+    """
+    # INSERT/UPDATE new values
+    names: List[str] = change.get("columnnames") or []
+    vals:  List[Any] = change.get("columnvalues") or []
+    if names and vals and "customer_id" in names:
+        try:
+            idx = names.index("customer_id")
+            v = vals[idx]
+            if v is not None and str(v):
+                return str(v)
+        except Exception:
+            pass
+
+    # UPDATE/DELETE old keys (requires include-pk=1 or REPLICA IDENTITY FULL)
+    oldkeys = change.get("oldkeys") or {}
+    keynames: List[str] = oldkeys.get("keynames") or []
+    keyvals:  List[Any] = oldkeys.get("keyvalues") or []
+    if keynames and keyvals and "customer_id" in keynames:
+        try:
+            idx = keynames.index("customer_id")
+            v = keyvals[idx]
+            if v is not None and str(v):
+                return str(v)
+        except Exception:
+            pass
+
+    return None
+
+
+def extract_customer_id_from_obj(obj: Dict[str, Any]) -> Optional[str]:
+    changes = obj.get("change") or []
+    for ch in changes:
+        cid = extract_customer_id_from_change(ch)
+        if cid:
+            return cid
+    return None
+
+
+def publish_to_sns(message: Dict[str, Any], group_id: Optional[str], dedupe_id: Optional[str]) -> None:
     """
     For FIFO topics:
-      - Always send MessageGroupId.
-      - Always provide MessageDeduplicationId (either LSN/XID-based or a content hash fallback),
-        so we don't depend on ContentBasedDeduplication being enabled at the topic.
+      - Always send MessageGroupId (prefer the exact customer_id string).
+      - Always provide MessageDeduplicationId (either LSN/XID-based or a content hash fallback).
     For standard topics:
       - Send just Message.
     """
@@ -141,14 +175,16 @@ def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[s
     kwargs = {"TopicArn": TOPIC_ARN, "Message": body}
 
     if is_fifo:
-        kwargs["MessageGroupId"] = group_id or DEFAULT_MESSAGE_GROUP
+        group = group_id if (group_id and str(group_id)) else DEFAULT_MESSAGE_GROUP
+        kwargs["MessageGroupId"] = str(group)
+
         if not dedupe_id:
-            # Fallback: content-hash based dedupe to satisfy FIFO requirement
             dedupe_id = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
         kwargs["MessageDeduplicationId"] = dedupe_id
 
     sns.publish(**kwargs)
 
+# ---------------- streaming ----------------
 
 def stream_pgoutput():
     """pgoutput is a binary protocol: use decode=False and forward base64 payload."""
@@ -161,12 +197,9 @@ def stream_pgoutput():
 
     print(f"[stream] Starting pgoutput on slot='{SLOT}', publications='{PGOUTPUT_PUBLICATIONS}'")
 
-    def on_message(msg):  # no type hint (compat across psycopg2 builds)
+    def on_message(msg):  # no type hint
         raw = getattr(msg, "payload", b"")
-        if isinstance(raw, str):
-            raw_bytes = raw.encode("utf-8", "ignore")
-        else:
-            raw_bytes = raw or b""
+        raw_bytes = raw.encode("utf-8", "ignore") if isinstance(raw, str) else (raw or b"")
 
         envelope = {
             "plugin": "pgoutput",
@@ -176,11 +209,11 @@ def stream_pgoutput():
             "payload_b64": base64.b64encode(raw_bytes).decode("ascii"),
         }
 
-        group_id = compute_group_id({})
+        # We cannot parse pgoutput here (binary) → use default group
+        group_id = DEFAULT_MESSAGE_GROUP
         dedupe_id = compute_dedupe_id(str(getattr(msg, "data_start", "")), None)
 
         publish_to_sns(envelope, group_id, dedupe_id)
-        # ACK via cursor (not the msg)
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
@@ -202,7 +235,7 @@ def stream_wal2json():
             "include-timestamp": "1",
             "include-pk": "1",
             "include-lsn": "1",
-            # add-tables / filter-tables can be supplied via env if you want to scope emissions
+            # Tip: scope with add-tables=schem.table,schem.table for lower noise
         }
 
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
@@ -218,28 +251,18 @@ def stream_wal2json():
         except Exception:
             obj = {"raw": text}
 
-        # Default group
-        group_id = DEFAULT_MESSAGE_GROUP
-
-        # Try to compute a meaningful group id from the first change row (if present)
-        xid = obj.get("xid")
-        try:
-            changes = obj.get("change") or []
-            if changes:
-                first = changes[0]
-                names = first.get("columnnames") or []
-                vals  = first.get("columnvalues") or []
-                row = {names[i]: vals[i] for i in range(min(len(names), len(vals)))}
-                group_id = compute_group_id(row)
-        except Exception:
-            pass
-
-        # Prefer the streaming LSN for dedupe; fall back to xid.
+        # Preferred dedupe from the streaming frame; fallback to value in payload
         lsn_from_stream = str(getattr(msg, "data_start", "")) or obj.get("lsn")
-        dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
+        xid = obj.get("xid")
 
+        # Group: exact customer_id if present; otherwise default
+        customer_id = extract_customer_id_from_obj(obj)
+        group_id = customer_id if customer_id else DEFAULT_MESSAGE_GROUP
+
+        dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
         publish_to_sns(obj, group_id, dedupe_id)
-        # ACK via cursor (not the msg)
+
+        # ACK
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
 
     try:
@@ -249,6 +272,8 @@ def stream_wal2json():
         cur.close()
         conn.close()
 
+
+# ---------------- main ----------------
 
 def main():
     if not TOPIC_ARN:
