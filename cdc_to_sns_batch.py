@@ -260,6 +260,20 @@ def stream_wal2json():
             obj = json.loads(text)
         except Exception:
             obj = {"raw": text}
+        # --- filter: publish only row changes (I/U/D) ---
+        act = obj.get("action")
+        if act is not None:
+            # v2 frame: only allow I/U/D
+            if act not in ("I", "U", "D"):
+                # ACK but don't publish (e.g., B/C)
+                cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
+                return
+        else:
+            # v1-style: require a non-empty "change" array
+            changes = obj.get("change") or []
+            if not changes:
+                cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
+                return
 
         # Dedupe
         lsn_from_stream = str(getattr(msg, "data_start", "")) or obj.get("lsn")
