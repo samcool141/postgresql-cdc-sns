@@ -4,7 +4,7 @@ import sys
 import base64
 import hashlib
 import traceback
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List
 
 import boto3
 import psycopg2
@@ -20,7 +20,11 @@ PUBLICATION   = os.getenv("PUBLICATION", "cdc_pub")
 TOPIC_ARN     = os.getenv("TOPIC_ARN")
 AWS_REGION    = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
 
-WAL2JSON_OPTS = os.getenv("WAL2JSON_OPTS", "pretty-print=0,format-version=2,include-xids=1,include-timestamp=1,include-pk=1,include-lsn=1,add-tables=poc.customer")              # e.g. 'pretty-print=1,format-version=2'
+# Default opts ensure keys/ids are present; remove add-tables if you want all tables
+WAL2JSON_OPTS = os.getenv(
+    "WAL2JSON_OPTS",
+    "pretty-print=0,format-version=2,include-xids=1,include-timestamp=1,include-pk=1,include-lsn=1"
+)
 PGOUTPUT_PROTO_VERSION = os.getenv("PGOUTPUT_PROTO_VERSION", "1")
 PGOUTPUT_PUBLICATIONS  = os.getenv("PGOUTPUT_PUBLICATIONS", PUBLICATION)
 
@@ -71,7 +75,6 @@ def try_create_slot(conn, slot: str, plugin: str) -> None:
             if "already exists" in msg:
                 print(f"[setup] Slot '{slot}' already exists ({plugin})")
                 return
-            # Common errors when plugin isn't present or allowed:
             if plugin == "wal2json" and (
                 "not installed" in msg
                 or "0a000" in msg
@@ -132,7 +135,7 @@ def extract_customer_id_from_change(change: Dict[str, Any]) -> Optional[str]:
             idx = names.index("customer_id")
             v = vals[idx]
             if v is not None and str(v):
-                return str(v)
+                return str(v).strip()
         except Exception:
             pass
 
@@ -145,7 +148,7 @@ def extract_customer_id_from_change(change: Dict[str, Any]) -> Optional[str]:
             idx = keynames.index("customer_id")
             v = keyvals[idx]
             if v is not None and str(v):
-                return str(v)
+                return str(v).strip()
         except Exception:
             pass
 
@@ -209,8 +212,7 @@ def stream_pgoutput():
             "payload_b64": base64.b64encode(raw_bytes).decode("ascii"),
         }
 
-        # We cannot parse pgoutput here (binary) → use default group
-        group_id = DEFAULT_MESSAGE_GROUP
+        group_id = DEFAULT_MESSAGE_GROUP  # cannot parse pgoutput here
         dedupe_id = compute_dedupe_id(str(getattr(msg, "data_start", "")), None)
 
         publish_to_sns(envelope, group_id, dedupe_id)
@@ -228,14 +230,12 @@ def stream_wal2json():
     """wal2json emits JSON text: use decode=True and parse."""
     options = parse_kv_opts(WAL2JSON_OPTS)
     if not options:
-        # Safe defaults so we always have xid/lsn/timestamp/pk
         options = {
             "format-version": "2",
             "include-xids": "1",
             "include-timestamp": "1",
             "include-pk": "1",
             "include-lsn": "1",
-            # Tip: scope with add-tables=schem.table,schem.table for lower noise
         }
 
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
@@ -255,9 +255,15 @@ def stream_wal2json():
         lsn_from_stream = str(getattr(msg, "data_start", "")) or obj.get("lsn")
         xid = obj.get("xid")
 
-        # Group: exact customer_id if present; otherwise default
+        # Group: EXACT customer_id if present; otherwise default
         customer_id = extract_customer_id_from_obj(obj)
         group_id = customer_id if customer_id else DEFAULT_MESSAGE_GROUP
+
+        # tiny debug so you can confirm grouping choice
+        if customer_id:
+            print(f"[group] customer_id={customer_id}")
+        else:
+            print("[group] customer_id not found, using default group")
 
         dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
         publish_to_sns(obj, group_id, dedupe_id)
