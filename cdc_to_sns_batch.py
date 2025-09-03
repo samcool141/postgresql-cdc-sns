@@ -196,7 +196,7 @@ def stream_wal2json():
         except Exception:
             pass
 
-        dedupe_id = compute_dedupe_id(None, xid)
+        dedupe_id = compute_dedupe_id(obj.get("lsn"), xid)
         publish_to_sns(obj, group_id, dedupe_id)
         # ACK via cursor (not the msg)
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
