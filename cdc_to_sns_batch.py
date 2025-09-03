@@ -122,43 +122,53 @@ def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
     return None
 
 
-def extract_customer_id_from_change(change: Dict[str, Any]) -> Optional[str]:
-    """
-    Try to extract 'customer_id' from a single wal2json change entry.
-    Looks in columnnames/columnvalues and oldkeys.keynames/keyvalues.
-    """
-    # INSERT/UPDATE new values
-    names: List[str] = change.get("columnnames") or []
-    vals:  List[Any] = change.get("columnvalues") or []
+# ---------- customer_id extraction for both wal2json formats ----------
+
+def _from_names_values(names: List[str], vals: List[Any]) -> Optional[str]:
     if names and vals and "customer_id" in names:
         try:
-            idx = names.index("customer_id")
-            v = vals[idx]
-            if v is not None and str(v):
-                return str(v).strip()
+            i = names.index("customer_id")
+            v = vals[i]
+            return str(v).strip() if v is not None else None
         except Exception:
-            pass
-
-    # UPDATE/DELETE old keys (requires include-pk=1 or REPLICA IDENTITY FULL)
-    oldkeys = change.get("oldkeys") or {}
-    keynames: List[str] = oldkeys.get("keynames") or []
-    keyvals:  List[Any] = oldkeys.get("keyvalues") or []
-    if keynames and keyvals and "customer_id" in keynames:
-        try:
-            idx = keynames.index("customer_id")
-            v = keyvals[idx]
-            if v is not None and str(v):
-                return str(v).strip()
-        except Exception:
-            pass
-
+            return None
     return None
 
+def _from_kv_list(items: List[Dict[str, Any]]) -> Optional[str]:
+    # items like [{"name":"customer_id","type":"uuid","value":"..."}]
+    for it in items or []:
+        if it.get("name") == "customer_id":
+            v = it.get("value")
+            return str(v).strip() if v is not None else None
+    return None
 
-def extract_customer_id_from_obj(obj: Dict[str, Any]) -> Optional[str]:
-    changes = obj.get("change") or []
-    for ch in changes:
-        cid = extract_customer_id_from_change(ch)
+def extract_customer_id_v1_change(change: Dict[str, Any]) -> Optional[str]:
+    # format-version 1 style (or old v2 with arrays)
+    cid = _from_names_values(change.get("columnnames") or [], change.get("columnvalues") or [])
+    if cid:
+        return cid
+    oldkeys = change.get("oldkeys") or {}
+    return _from_names_values(oldkeys.get("keynames") or [], oldkeys.get("keyvalues") or [])
+
+def extract_customer_id_v2_action(obj: Dict[str, Any]) -> Optional[str]:
+    # format-version 2 action frames: action in {'I','U','D'} with 'columns' and 'pk'
+    action = obj.get("action")
+    if action not in ("I", "U", "D"):
+        return None
+    # Prefer new column values, then PK
+    cid = _from_kv_list(obj.get("columns") or [])
+    if cid:
+        return cid
+    return _from_kv_list(obj.get("pk") or [])
+
+def extract_customer_id(obj: Dict[str, Any]) -> Optional[str]:
+    # First try v2 action-style
+    cid = extract_customer_id_v2_action(obj)
+    if cid:
+        return cid
+    # Then try v1 change-array style
+    for ch in obj.get("change") or []:
+        cid = extract_customer_id_v1_change(ch)
         if cid:
             return cid
     return None
@@ -251,21 +261,22 @@ def stream_wal2json():
         except Exception:
             obj = {"raw": text}
 
-        # Preferred dedupe from the streaming frame; fallback to value in payload
+        # Dedupe
         lsn_from_stream = str(getattr(msg, "data_start", "")) or obj.get("lsn")
         xid = obj.get("xid")
+        dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
 
         # Group: EXACT customer_id if present; otherwise default
-        customer_id = extract_customer_id_from_obj(obj)
+        customer_id = extract_customer_id(obj)
         group_id = customer_id if customer_id else DEFAULT_MESSAGE_GROUP
 
-        # tiny debug so you can confirm grouping choice
+        # Debug to confirm grouping choice
         if customer_id:
             print(f"[group] customer_id={customer_id}")
         else:
+            # keep this log for now; you can remove later
             print("[group] customer_id not found, using default group")
 
-        dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
         publish_to_sns(obj, group_id, dedupe_id)
 
         # ACK
