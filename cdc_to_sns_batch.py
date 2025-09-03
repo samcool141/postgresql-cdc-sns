@@ -20,7 +20,7 @@ PUBLICATION   = os.getenv("PUBLICATION", "cdc_pub")
 TOPIC_ARN     = os.getenv("TOPIC_ARN")
 AWS_REGION    = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
 
-WAL2JSON_OPTS = os.getenv("WAL2JSON_OPTS", "")              # e.g. 'pretty-print=1,format-version=2'
+WAL2JSON_OPTS = os.getenv("WAL2JSON_OPTS", "pretty-print=0,format-version=2,include-xids=1,include-timestamp=1,include-pk=1,include-lsn=1,add-tables=poc.customer")              # e.g. 'pretty-print=1,format-version=2'
 PGOUTPUT_PROTO_VERSION = os.getenv("PGOUTPUT_PROTO_VERSION", "1")
 PGOUTPUT_PUBLICATIONS  = os.getenv("PGOUTPUT_PUBLICATIONS", PUBLICATION)
 
