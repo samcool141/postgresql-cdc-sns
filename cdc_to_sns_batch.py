@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import base64
+import hashlib
 import traceback
 from typing import Dict, Any, Optional
 
@@ -46,6 +47,7 @@ def parse_kv_opts(s: str) -> Dict[str, str]:
 
 
 def ensure_publication(conn) -> None:
+    """Only for pgoutput."""
     with conn.cursor() as cur:
         try:
             cur.execute(sql.SQL("CREATE PUBLICATION {} FOR ALL TABLES").format(sql.Identifier(PUBLICATION)))
@@ -68,8 +70,13 @@ def try_create_slot(conn, slot: str, plugin: str) -> None:
             if "already exists" in msg:
                 print(f"[setup] Slot '{slot}' already exists ({plugin})")
                 return
-            if plugin == "wal2json" and ("not installed" in msg or "0a000" in msg):
-                print("[fatal] wal2json not available on this server (Aurora typically). Use pgoutput or RDS PG.")
+            # Common errors when plugin isn't present or allowed:
+            if plugin == "wal2json" and (
+                "not installed" in msg
+                or "0a000" in msg
+                or "logical decoding plugin" in msg and "not found" in msg
+            ):
+                print("[fatal] wal2json not available on this server build. Use pgoutput (or another engine/version).")
                 sys.exit(2)
             print(f"[setup] create slot error: {e}")
             raise
@@ -106,6 +113,10 @@ def compute_group_id(payload: Dict[str, Any]) -> str:
 
 
 def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
+    """
+    Preferred: LSN (stable and monotonic per stream).
+    Fallback: XID.
+    """
     if not DEDUPE_FROM_LSN:
         return None
     if lsn:
@@ -116,13 +127,26 @@ def compute_dedupe_id(lsn: Optional[str], xid: Optional[int]) -> Optional[str]:
 
 
 def publish_to_sns(message: Dict[str, Any], group_id: str, dedupe_id: Optional[str]) -> None:
-    kwargs = {
-        "TopicArn": TOPIC_ARN,
-        "Message": json.dumps(message, separators=(",", ":"), default=str),
-        "MessageGroupId": group_id,
-    }
-    if dedupe_id:
+    """
+    For FIFO topics:
+      - Always send MessageGroupId.
+      - Always provide MessageDeduplicationId (either LSN/XID-based or a content hash fallback),
+        so we don't depend on ContentBasedDeduplication being enabled at the topic.
+    For standard topics:
+      - Send just Message.
+    """
+    is_fifo = bool(TOPIC_ARN and TOPIC_ARN.endswith(".fifo"))
+    body = json.dumps(message, separators=(",", ":"), default=str)
+
+    kwargs = {"TopicArn": TOPIC_ARN, "Message": body}
+
+    if is_fifo:
+        kwargs["MessageGroupId"] = group_id or DEFAULT_MESSAGE_GROUP
+        if not dedupe_id:
+            # Fallback: content-hash based dedupe to satisfy FIFO requirement
+            dedupe_id = "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
         kwargs["MessageDeduplicationId"] = dedupe_id
+
     sns.publish(**kwargs)
 
 
@@ -170,6 +194,17 @@ def stream_pgoutput():
 def stream_wal2json():
     """wal2json emits JSON text: use decode=True and parse."""
     options = parse_kv_opts(WAL2JSON_OPTS)
+    if not options:
+        # Safe defaults so we always have xid/lsn/timestamp/pk
+        options = {
+            "format-version": "2",
+            "include-xids": "1",
+            "include-timestamp": "1",
+            "include-pk": "1",
+            "include-lsn": "1",
+            # add-tables / filter-tables can be supplied via env if you want to scope emissions
+        }
+
     conn = psycopg2.connect(PG_DSN, connection_factory=extras.LogicalReplicationConnection)
     cur = conn.cursor()
 
@@ -183,7 +218,10 @@ def stream_wal2json():
         except Exception:
             obj = {"raw": text}
 
+        # Default group
         group_id = DEFAULT_MESSAGE_GROUP
+
+        # Try to compute a meaningful group id from the first change row (if present)
         xid = obj.get("xid")
         try:
             changes = obj.get("change") or []
@@ -196,7 +234,10 @@ def stream_wal2json():
         except Exception:
             pass
 
-        dedupe_id = compute_dedupe_id(obj.get("lsn"), xid)
+        # Prefer the streaming LSN for dedupe; fall back to xid.
+        lsn_from_stream = str(getattr(msg, "data_start", "")) or obj.get("lsn")
+        dedupe_id = compute_dedupe_id(lsn_from_stream, xid)
+
         publish_to_sns(obj, group_id, dedupe_id)
         # ACK via cursor (not the msg)
         cur.send_feedback(flush_lsn=getattr(msg, "data_start", None))
