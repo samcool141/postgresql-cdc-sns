@@ -23,7 +23,7 @@ AWS_REGION    = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
 # Default opts ensure keys/ids are present; remove add-tables if you want all tables
 WAL2JSON_OPTS = os.getenv(
     "WAL2JSON_OPTS",
-    "pretty-print=0,format-version=2,include-xids=1,include-timestamp=1,include-pk=1,include-lsn=1,add-tables=poc.transaction,poc.subscription,poc.invoice,poc.card"
+    "pretty-print=0,format-version=2,include-xids=1,include-timestamp=1,include-pk=1,include-lsn=1"
 )
 PGOUTPUT_PROTO_VERSION = os.getenv("PGOUTPUT_PROTO_VERSION", "1")
 PGOUTPUT_PUBLICATIONS  = os.getenv("PGOUTPUT_PUBLICATIONS", PUBLICATION)
